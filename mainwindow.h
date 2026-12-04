@@ -27,6 +27,8 @@ extern "C" {
    #include "ch341a.h"
 }
 
+class QCloseEvent;
+class QThread;
 
 namespace Ui {
 class MainWindow;
@@ -39,6 +41,9 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow();
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
 
 public slots:
 
@@ -70,9 +75,11 @@ private slots:
 
 private:
     Ui::MainWindow *ui;
+    QThread *flashJob = nullptr;
+    void startFlashJob(unsigned steps);
+    void updateDetectedChip(JEDEC id);
     int statusCH341;
     QByteArray chipData;
-    uint32_t currentChipSize, currentNumBlocks, currentBlockSize;
     uint8_t currentSpeed;
     QString bytePrint(unsigned char z);
     QVector <QString> chType = {"SPI_FLASH","25_EEPROM","93_EEPROM","24_EEPROM","95_EEPROM"};
@@ -98,7 +105,6 @@ private:
     QString fileName;
     QHexEdit *hexEdit;
     QString sizeConvert(int a);
-    QString hexiAddr(uint32_t a);
     uint32_t hexToInt(QString str);
     void ch341StatusFlashing();
     QByteArray block;

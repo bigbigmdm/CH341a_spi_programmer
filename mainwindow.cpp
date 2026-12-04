@@ -20,10 +20,126 @@
 #include <QErrorMessage>
 #include <QDragEnterEvent>
 #include <QtGui>
+#include <QElapsedTimer>
+#include <QThread>
+#include <cstring>
+#include <utility>
 #include "qhexedit.h"
 #include "dialogsp.h"
 #include "dialogrp.h"
 #include <alloca.h>
+
+namespace {
+enum FlashStep : unsigned { Detect = 1, Read = 2, Erase = 4, Write = 8, Verify = 16 };
+
+// The C driver has a process-global USB handle. Only one job may own it.
+class FlashJob final : public QThread
+{
+public:
+    using QThread::QThread;
+
+    unsigned steps;
+    int size, page, speed;
+    QProgressBar *progress;
+    QByteArray data;
+    QString error;
+    int connection = -1;
+    JEDEC id{};
+
+private:
+    void run() override
+    {
+        connection = ch341Configure(CH341A_USB_VENDOR, CH341A_USB_PRODUCT);
+        if (connection != 0) {
+            error = tr("Cannot open the CH341A programmer. Check its connection and USB permissions.");
+            return;
+        }
+        struct Release {
+            ~Release() { ch341Release(); }
+        } release;
+        if (ch341SetStream(speed) != 3) {
+            error = tr("Cannot configure the programmer.");
+            return;
+        }
+        if (steps == Detect) {
+            id = GetJedecId();
+            if ((id.man == 0xff && id.type == 0xff && id.capacity == 0xff) ||
+                (id.man == 0 && id.type == 0 && id.capacity == 0)) {
+                error = tr("No flash chip detected.");
+            }
+            return;
+        }
+
+        int completed = 0;
+        QElapsedTimer progressTimer;
+        progressTimer.start();
+        const auto reportProgress = [this, &completed, &progressTimer](bool force) {
+            ++completed;
+            if (force || progressTimer.elapsed() >= 50) {
+                QMetaObject::invokeMethod(progress, "setValue", Qt::QueuedConnection,
+                                          Q_ARG(int, completed));
+                progressTimer.restart();
+            }
+        };
+        if (steps & Erase) {
+            if (ch341EraseChip() != 0) {
+                error = tr("Could not start chip erase.");
+                return;
+            }
+            QElapsedTimer eraseTimer;
+            eraseTimer.start();
+            while (true) {
+                const int status = ch341ReadStatus();
+                if (status < 0 || eraseTimer.elapsed() >= 120000) {
+                    error = status < 0 ? tr("Could not read erase status.") : tr("Chip erase timed out.");
+                    return;
+                }
+                if (!(status & 1))
+                    break;
+                msleep(100);
+            }
+            reportProgress(true);
+        }
+
+        if (steps & Read)
+            data.resize(size);
+        auto *bytes = reinterpret_cast<uint8_t *>(data.data());
+        QByteArray scratch;
+        if (steps & Verify)
+            scratch.resize(page);
+        auto *readback = reinterpret_cast<uint8_t *>(scratch.data());
+        for (const FlashStep step : {Read, Write, Verify}) {
+            if (!(steps & step))
+                continue;
+            for (int offset = 0; offset < size; offset += page) {
+                auto *block = bytes + offset;
+                if (step == Write) {
+                    if (ch341SpiWrite(block, offset, page) != 0) {
+                        error = tr("Write failed at 0x%1. The chip may be partially programmed.").arg(offset, 0, 16);
+                        return;
+                    }
+                } else {
+                    if (ch341SpiRead(step == Verify ? readback : block, offset, page) != 3) {
+                        error = tr("Read failed at 0x%1.").arg(offset, 0, 16);
+                        return;
+                    }
+                    if (step == Verify && std::memcmp(block, readback, page) != 0) {
+                        int i = 0;
+                        while (block[i] == readback[i])
+                            ++i;
+                        error = tr("Verification failed at 0x%1: expected %2, read %3.")
+                                    .arg(offset + i, 0, 16)
+                                    .arg(block[i], 2, 16, QLatin1Char('0'))
+                                    .arg(readback[i], 2, 16, QLatin1Char('0'));
+                        return;
+                    }
+                }
+                reportProgress(offset + page == size);
+            }
+        }
+    }
+};
+}
 
 MainWindow::MainWindow(QWidget *parent) :
     QMainWindow(parent),
@@ -71,9 +187,6 @@ MainWindow::MainWindow(QWidget *parent) :
     ui->comboBox_size->addItem("16 M", 16384 * 1024);
     ui->comboBox_size->addItem("32 M", 32768 * 1024);
     ui->comboBox_size->addItem("64 M", 65536 * 1024);
-    currentChipSize = 0;
-    currentNumBlocks = 0;
-    currentBlockSize = 0;
     currentSpeed = 0;
     blockStartAddr = 0;
     blockLen = 0;
@@ -209,7 +322,110 @@ MainWindow::MainWindow(QWidget *parent) :
 
 MainWindow::~MainWindow()
 {
+    if (flashJob)
+        flashJob->wait();
     delete ui;
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    if (flashJob) {
+        ui->statusBar->showMessage(tr("Wait for the flash operation to finish before closing."));
+        event->ignore();
+        return;
+    }
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::startFlashJob(unsigned steps)
+{
+    if (!steps || flashJob)
+        return;
+
+    const int size = ui->comboBox_size->currentData().toInt();
+    const int page = ui->comboBox_page->currentData().toInt();
+    const int passes = bool(steps & Read) + bool(steps & Write) + bool(steps & Verify);
+    if (passes && (size <= 0 || page <= 0 || size % page)) {
+        QMessageBox::warning(this, tr("Error"), tr("Detect the chip or select its size and page size first."));
+        return;
+    }
+    QByteArray data;
+    if (steps & (Write | Verify)) {
+        data = hexEdit->data();
+        if (data.size() != size) {
+            QMessageBox::warning(this, tr("Error"),
+                                 tr("Load a %1-byte image before programming or verifying this chip.").arg(size));
+            return;
+        }
+    }
+
+    auto *job = new FlashJob(this);
+    job->steps = steps;
+    job->size = size;
+    job->page = page;
+    job->speed = currentSpeed;
+    job->progress = ui->progressBar;
+    job->data = std::move(data);
+    flashJob = job;
+
+    const auto setControlsEnabled = [this](bool enabled) {
+        ui->groupBox->setEnabled(enabled);
+        ui->groupBox_2->setEnabled(enabled);
+        ui->mainToolBar->setEnabled(enabled);
+        ui->menuBar->setEnabled(enabled);
+        hexEdit->setEnabled(enabled);
+    };
+    setControlsEnabled(false);
+    ui->progressBar->setRange(0, (passes ? passes * (size / page) : 0) + bool(steps & Erase));
+    ui->progressBar->setValue(0);
+    ui->statusBar->showMessage(steps == Detect ? tr("Detecting flash…") :
+                              steps == Read ? tr("Reading flash…") :
+                              steps == Erase ? tr("Erasing flash…") :
+                              steps == Verify ? tr("Verifying flash…") : tr("Programming flash…"));
+
+    connect(job, &QThread::finished, this, [this, job, setControlsEnabled] {
+        flashJob = nullptr;
+        statusCH341 = job->connection;
+        ch341StatusFlashing();
+        if (job->error.isEmpty()) {
+            if (job->steps == Detect)
+                updateDetectedChip(job->id);
+            else if (job->steps == Read) {
+                chipData = std::move(job->data);
+                hexEdit->setData(chipData);
+            }
+        }
+        ui->progressBar->setRange(0, 100);
+        ui->progressBar->setValue(job->error.isEmpty() ? 100 : 0);
+        ui->statusBar->showMessage(job->error.isEmpty() ? tr("Operation complete.") : tr("Operation failed."));
+        setControlsEnabled(true);
+        const QString error = job->error;
+        job->deleteLater();
+        if (!error.isEmpty())
+            QMessageBox::warning(this, tr("Error"), error);
+    }, Qt::QueuedConnection);
+    job->start();
+}
+
+void MainWindow::updateDetectedChip(JEDEC id)
+{
+    ui->jedecEdit->setText(bytePrint(id.man) + " " + bytePrint(id.type) + " " + bytePrint(id.capacity));
+    const auto select = [](QComboBox *box, int index) {
+        if (index >= 0)
+            box->setCurrentIndex(index);
+    };
+    for (int i = 0; i < max_rec; ++i) {
+        const auto &chip = chips[i];
+        if (id.man != chip.chipJedecIDMan || id.type != chip.chipJedecIDDev ||
+            id.capacity != chip.chipJedecIDCap)
+            continue;
+        select(ui->comboBox_man, ui->comboBox_man->findText(chip.chipManuf));
+        select(ui->comboBox_name, ui->comboBox_name->findText(chip.chipName));
+        select(ui->comboBox_size, ui->comboBox_size->findData(chip.chipSize));
+        select(ui->comboBox_page, ui->comboBox_page->findData(chip.blockSize));
+        select(ui->comboBox_vcc, ui->comboBox_vcc->findText(chip.chipVCC));
+        break;
+    }
 }
 QString MainWindow::bytePrint(unsigned char z)
 {
@@ -225,61 +441,7 @@ QString MainWindow::bytePrint(unsigned char z)
 
 void MainWindow::on_pushButton_clicked()
 {
-    statusCH341 = ch341Configure(0x1a86,0x5512);
-    ch341StatusFlashing();
-    ch341SetStream(currentSpeed);
-    //Reading data from chip
-    if ((currentNumBlocks > 0) && (currentBlockSize >0))
-    {
-    uint32_t addr = 0;
-    uint32_t curBlock = 0;
-    uint32_t j, k;
-    int res;
-    //progerssbar settings
-    ui->progressBar->setRange(0, static_cast<int>(currentNumBlocks));
-    ui->progressBar->setValue(0);
-    //uint8_t buf[currentBlockSize];
-    uint8_t *buf;
-    buf = (uint8_t *)malloc(currentBlockSize);
-    ui->pushButton->setStyleSheet("QPushButton{color:#fff;background-color:#f66;border-radius: 20px;border: 2px solid #094065;border-radius:8px;font-weight:600;}");
-    ui->statusBar->showMessage("Reading data from " + ui->comboBox_name->currentText());
-    //Select bus speed
-    //
-    for (k = 0; k < currentNumBlocks; k++)
-      {
-         //int32_t ch341SpiRead(uint8_t *buf, uint32_t add, uint32_t len);
-         res = ch341SpiRead(buf, curBlock * currentBlockSize, currentBlockSize);
-         // if res=-1 - error, stop
-         if (statusCH341 != 0)
-           {
-             QMessageBox::about(this, "Error", "Programmer CH341a is not connected!");
-             break;
-           }
-         if (res != 3)
-           {
-             QMessageBox::about(this, "Error", "Error reading sector " + QString::number(curBlock));
-             break;
-           }
-         for (j = 0; j < currentBlockSize; j++)
-            {
-                  chipData[addr + j] = char(buf[addr + j - k * currentBlockSize]);
-            }
-         addr = addr + currentBlockSize;
-         curBlock++;
-         if (curBlock == 2) hexEdit->setData(chipData); //show buffer in hehedit while chip data is being loaded
-         ui->progressBar->setValue(static_cast<int>(curBlock));
-      }
-    }
-    else
-    {
-    //Not correct Number fnd size of blocks
-     QMessageBox::about(this, "Error", "Before reading from chip please press 'Detect' button.");
-    }
-    hexEdit->setData(chipData);
-    ui->statusBar->showMessage("");
-    ui->progressBar->setValue(0);
-    ui->pushButton->setStyleSheet("QPushButton{color:#fff;background-color:rgb(120, 183, 140);border-radius: 20px;border: 2px solid #094065;border-radius:8px;font-weight:600;}");
-    ch341Release();
+    startFlashJob(Read);
 }
 QString MainWindow::sizeConvert(int a)
 {
@@ -293,102 +455,21 @@ QString MainWindow::sizeConvert(int a)
 
 void MainWindow::on_pushButton_2_clicked()
 {
-    //searching the connected chip in database
-    statusCH341 = ch341Configure(0x1a86,0x5512);
-    ch341StatusFlashing();
-    ch341SetStream(currentSpeed);
-    if (statusCH341 != 0)
-      {
-        QMessageBox::about(this, "Error", "Programmer CH341a is not connected!");
-        return;
-      }
-
-    ui->pushButton_2->setStyleSheet("QPushButton {color:#fff;background-color:#f66;border-radius: 20px;border: 2px solid #094065;border-radius:8px;font-weight:600;}");
-    int i, index;
-    // print JEDEC info
-    struct JEDEC listJEDEC;
-    //ui->sizeEdit->setText(QString::number(ch341SpiCapacity()));
-    listJEDEC = GetJedecId();
-    if ((listJEDEC.man == 0xff) && (listJEDEC.type == 0xff) && (listJEDEC.capacity == 0xff))
-    {
-        QMessageBox::about(this, "Error", "The chip is not connect or missing!");
-        ui->pushButton_2->setStyleSheet("QPushButton{color:#fff;background-color:rgb(120, 183, 140);border-radius: 20px;border: 2px solid #094065;border-radius:8px;font-weight:600;}");
-        ch341Release();
-        return;
-    }
-    ui->jedecEdit->setText(bytePrint(listJEDEC.man) + " " + bytePrint(listJEDEC.type) + " " + bytePrint(listJEDEC.capacity));
-    for (i = 0; i< max_rec; i++)
-    {
-        if ((listJEDEC.man == chips[i].chipJedecIDMan) && (listJEDEC.type == chips[i].chipJedecIDDev) && (listJEDEC.capacity == chips[i].chipJedecIDCap))
-        {            
-            index = ui->comboBox_man->findText(chips[i].chipManuf);
-                        if ( index != -1 )
-                        { // -1 for not found
-                           ui->comboBox_man->setCurrentIndex(index);
-                        }
-                        index = ui->comboBox_name->findText(chips[i].chipName);
-                                    if ( index != -1 )
-                                    { // -1 for not found
-                                       ui->comboBox_name->setCurrentIndex(index);
-                                    }
-
-            index = ui->comboBox_size->findData(chips[i].chipSize);
-            if ( index != -1 )
-            { // -1 for not found
-               ui->comboBox_size->setCurrentIndex(index);
-            }
-            index = ui->comboBox_page->findData(chips[i].blockSize);
-            if ( index != -1 )
-            { // -1 for not found
-               ui->comboBox_page->setCurrentIndex(index);
-            }
-            index = ui->comboBox_vcc->findText(chips[i].chipVCC);
-            if ( index != -1 )
-            { // -1 for not found
-               ui->comboBox_vcc->setCurrentIndex(index);
-            }
-
-            ui->pushButton_2->setStyleSheet("QPushButton{color:#fff;background-color:rgb(120, 183, 140);border-radius: 20px;border: 2px solid #094065;border-radius:8px;font-weight:600;}");
-            break;
-        }
-    }
-    ui->pushButton_2->setStyleSheet("QPushButton{color:#fff;background-color:rgb(120, 183, 140);border-radius: 20px;border: 2px solid #094065;border-radius:8px;font-weight:600;}");
-    ch341Release();
+    startFlashJob(Detect);
 }
 
-void MainWindow::on_comboBox_size_currentIndexChanged(int index)
+void MainWindow::on_comboBox_size_currentIndexChanged(int)
 {
-    //qDebug() <<"size="<< ui->comboBox_size->currentData().toInt() << " block_size=" << ui->comboBox_page->currentData().toInt();
-    currentChipSize = ui->comboBox_size->currentData().toUInt();
-    currentBlockSize = ui->comboBox_page->currentData().toUInt();
-    if ((currentChipSize !=0) && (currentBlockSize!=0))
-    {
-        currentNumBlocks = currentChipSize / currentBlockSize;
-        chipData.resize(static_cast<int>(currentChipSize));
-        for (uint32_t i=0; i < currentChipSize; i++)
-        {
-            chipData[i] = char(0xff);
-        }
+    const int size = ui->comboBox_size->currentData().toInt();
+    if (size > 0 && ui->comboBox_page->currentData().toInt() > 0) {
+        chipData.fill(char(0xff), size);
         hexEdit->setData(chipData);
     }
-    index = index + 0;
 }
 
 void MainWindow::on_comboBox_page_currentIndexChanged(int index)
 {
-    currentChipSize = ui->comboBox_size->currentData().toUInt();
-    currentBlockSize = ui->comboBox_page->currentData().toUInt();
-    if ((currentChipSize !=0) && (currentBlockSize!=0))
-    {
-        currentNumBlocks = currentChipSize / currentBlockSize;
-        chipData.resize(static_cast<int>(currentChipSize));
-        for (uint32_t i=0; i < currentChipSize; i++)
-        {
-            chipData[i] = char(0xff);
-        }
-        hexEdit->setData(chipData);
-    }
-    index = index + 0;
+    on_comboBox_size_currentIndexChanged(index);
 }
 
 void MainWindow::on_comboBox_speed_currentIndexChanged(int index)
@@ -396,7 +477,6 @@ void MainWindow::on_comboBox_speed_currentIndexChanged(int index)
     if (ui->comboBox_speed->currentData().toInt() != -1)
     {
        currentSpeed =  static_cast<unsigned char>(ui->comboBox_speed->currentData().toInt());
-       ch341SetStream(currentSpeed);
     }
     index = index + 0;
 }
@@ -426,33 +506,7 @@ void MainWindow::on_actionSave_triggered()
 
 void MainWindow::on_actionErase_triggered()
 {
-    statusCH341 = ch341Configure(0x1a86,0x5512);
-    ch341StatusFlashing();
-    ch341SetStream(currentSpeed);
-    int i;
-    if (statusCH341 != 0)
-      {
-        QMessageBox::about(this, "Error", "Programmer CH341a is not connected!");
-        return;
-      }
-    ui->statusBar->showMessage("Erasing the " + ui->comboBox_name->currentText());
-    ui->checkBox->setStyleSheet("QCheckBox{font-weight:600;}");
-    ui->centralWidget->repaint();
-    ui->progressBar->setRange(0, 100);
-    ui->progressBar->setValue(50);
-    ch341EraseChip();
-    for (i=0; i < 120; i++)
-    {
-       sleep(1);
-       qDebug() << "Status=" << ch341ReadStatus() << " " << i;
-       if (ch341ReadStatus() == 0) break;
-    }
-    qDebug() << "Status=" << ch341ReadStatus();
-    ui->checkBox->setStyleSheet("");
-    ui->statusBar->showMessage("");
-    ui->progressBar->setValue(0);
-    ui->centralWidget->repaint();
-    ch341Release();
+    startFlashJob(Erase);
 }
 
 void MainWindow::on_actionUndo_triggered()
@@ -487,64 +541,7 @@ void MainWindow::on_actionOpen_triggered()
 
 void MainWindow::on_actionWrite_triggered()
 {
-    //Writting data to chip
-    statusCH341 = ch341Configure(0x1a86,0x5512);
-    ch341StatusFlashing();
-    ch341SetStream(currentSpeed);
-    if (statusCH341 != 0)
-      {
-        QMessageBox::about(this, "Error", "Programmer CH341a is not connected!");
-        return;
-      }
-    if ((currentNumBlocks > 0) && (currentBlockSize >0))
-    {
-    uint32_t addr = 0;
-    uint32_t curBlock = 0;
-    uint32_t j, k;
-    int res;
-    ui->statusBar->showMessage("Writing data to " + ui->comboBox_name->currentText());
-    //progerssbar settings
-    ui->progressBar->setRange(0, static_cast<int>(currentNumBlocks));
-    ui->checkBox_2->setStyleSheet("QCheckBox{font-weight:800;}");
-    chipData = hexEdit->data();
-    //uint8_t buf[currentBlockSize];
-    uint8_t *buf;
-    buf = (uint8_t *)malloc(currentBlockSize);
-    for (k = 0; k < currentNumBlocks; k++)
-      {
-
-         for (j = 0; j < currentBlockSize; j++)
-            {
-               buf[addr + j - k * currentBlockSize] = static_cast<uint8_t>(chipData[addr + j]) ;
-            }
-         //int32_t ch341SpiWrite(uint8_t *buf, uint32_t add, uint32_t len)
-         res = ch341SpiWrite(buf, curBlock * currentBlockSize, currentBlockSize);
-         // if res=-1 - error, stop
-         if (statusCH341 != 0)
-           {
-             QMessageBox::about(this, "Error", "Programmer CH341a is not connected!");
-             break;
-           }
-         if (res != 0)
-           {
-             QMessageBox::about(this, "Error", "Error writing sector " + QString::number(curBlock));
-             break;
-           }
-         addr = addr + currentBlockSize;
-         curBlock++;
-         ui->progressBar->setValue(static_cast<int>(curBlock));
-
-      }
-    }
-    else
-    {
-    //Not correct Number fnd size of blocks
-     QMessageBox::about(this, "Error", "Before reading from chip please press 'Detect' button.");
-    }
-    ui->progressBar->setValue(0);
-    ui->checkBox_2->setStyleSheet("");
-    ui->statusBar->showMessage("");
-    ch341Release();
+    startFlashJob(Write);
 }
 
 void MainWindow::on_actionRead_triggered()
@@ -554,7 +551,6 @@ void MainWindow::on_actionRead_triggered()
 
 void MainWindow::on_actionExit_triggered()
 {
-    ch341Release();
     MainWindow::close();
 }
 
@@ -619,90 +615,19 @@ void MainWindow::on_comboBox_name_currentIndexChanged(const QString &arg1)
 
 void MainWindow::on_actionVerify_triggered()
 {
-    //Reading data from chip
-    statusCH341 = ch341Configure(0x1a86,0x5512);
-    ch341StatusFlashing();
-    ch341SetStream(currentSpeed);
-    if ((currentNumBlocks > 0) && (currentBlockSize >0))
-    {
-    uint32_t addr = 0;
-    uint32_t curBlock = 0;
-    uint32_t j, k;
-    int  res;
-    //progerssbar settings
-    ui->progressBar->setRange(0, static_cast<int>(currentNumBlocks));
-    ui->progressBar->setValue(0);
-    //uint8_t buf[currentBlockSize];
-    uint8_t *buf;
-    buf = (uint8_t *)malloc(currentBlockSize);
-    chipData = hexEdit->data();
-    ui->checkBox_3->setStyleSheet("QCheckBox{font-weight:800;}");
-    ui->statusBar->showMessage("Veryfing data from " + ui->comboBox_name->currentText());
-    //Select bus speed
-    //
-    for (k = 0; k < currentNumBlocks; k++)
-      {
-         //int32_t ch341SpiRead(uint8_t *buf, uint32_t add, uint32_t len);
-         res = ch341SpiRead(buf, curBlock * currentBlockSize, currentBlockSize);
-         // if res=-1 - error, stop
-         if (statusCH341 != 0)
-           {
-             QMessageBox::about(this, "Error", "Programmer CH341a is not connected!");
-             break;
-           }
-         if (res != 3)
-           {
-             QMessageBox::about(this, "Error", "Error reading sector " + QString::number(curBlock));
-             break;
-           }
-         for (j = 0; j < currentBlockSize; j++)
-            {
-                 if (chipData[addr + j] != char(buf[addr + j - k * currentBlockSize]))
-                 {
-                     //error compare
-                     QMessageBox::about(this, "Error", "Error comparing data!\nAddress:   " + hexiAddr(addr + j) + "\nBuffer: " + bytePrint(static_cast<unsigned char>(chipData[addr + j])) + "    Chip: " + bytePrint(static_cast<unsigned char>(buf[addr + j - k * currentBlockSize])));
-                     ui->statusBar->showMessage("");
-                     ui->checkBox_3->setStyleSheet("");
-                     return;
-                 }
-            }
-         addr = addr + currentBlockSize;
-         curBlock++;
-         ui->progressBar->setValue(static_cast<int>(curBlock));
-      }
-    }
-    else
-    {
-    //Not correct Number fnd size of blocks
-     QMessageBox::about(this, "Error", "Before reading from chip please press 'Detect' button.");
-    }
-    ui->statusBar->showMessage("");
-    ui->progressBar->setValue(0);
-    ui->checkBox_3->setStyleSheet("");
-    ch341Release();
-}
-QString MainWindow::hexiAddr(uint32_t add)
-{
- QString rez = "";
- uint8_t A,B,C,D;
- D = 0xFF & add;
- add = add >> 8;
- C = 0xFF & add;
- add = add >> 8;
- B = 0xFF & add;
- add = add >> 8;
- A = 0xFF & add;
- rez = bytePrint(A) + bytePrint(B) + bytePrint(C) + bytePrint(D);
- return rez;
+    startFlashJob(Verify);
 }
 
 void MainWindow::on_pushButton_3_clicked()
 {
-    ui->pushButton_3->setStyleSheet("QPushButton{color:#fff;background-color:#f66;border-radius: 20px;border: 2px solid #094065;border-radius:8px;font-weight:600;}");
-    if (ui->checkBox->isChecked()) MainWindow::on_actionErase_triggered();
-    if (ui->checkBox_2->isChecked()) MainWindow::on_actionWrite_triggered();
-    if (ui->checkBox_3->isChecked()) MainWindow::on_actionVerify_triggered();
-    ui->pushButton_3->setStyleSheet("QPushButton{color:#fff;background-color:rgb(120, 183, 140);border-radius: 20px;border: 2px solid #094065;border-radius:8px;font-weight:600;}");
+    unsigned steps = 0;
+    if (ui->checkBox->isChecked())
+        steps |= Erase;
+    if (ui->checkBox_2->isChecked())
+        steps |= Write;
+    if (ui->checkBox_3->isChecked())
+        steps |= Verify;
+    startFlashJob(steps);
 }
 
 void MainWindow::receiveAddr(QString addressData)

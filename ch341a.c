@@ -28,6 +28,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <signal.h>
+#include <time.h>
 #include "ch341a.h"
 
 struct libusb_device_handle *devHandle = NULL;
@@ -72,6 +73,7 @@ int32_t ch341Configure(uint16_t vid, uint16_t pid)
 
     if(!(devHandle = libusb_open_device_with_vid_pid(NULL, vid, pid))) {
         fprintf(stderr, "Couldn't open device [%04x:%04x].\n", vid, pid);
+        libusb_exit(NULL);
         return -1;
     }
 
@@ -115,6 +117,7 @@ release_interface:
 close_handle:
     libusb_close(devHandle);
     devHandle = NULL;
+    libusb_exit(NULL);
     return -1;
 }
 
@@ -445,6 +448,22 @@ void cbBulkIn(struct libusb_transfer *transfer)
     return;
 }
 
+static int submit_spi_exchange(struct libusb_transfer *rx, struct libusb_transfer *tx,
+                               struct spi_transfer_in *state)
+{
+    if (libusb_submit_transfer(rx) < 0)
+        return -1;
+    if (libusb_submit_transfer(tx) >= 0)
+        return 0;
+
+    // Drain the RX callback before freeing its transfer and stack buffers.
+    libusb_cancel_transfer(rx);
+    struct timeval timeout = {0, 100};
+    while (state->bulk_count == 0)
+        libusb_handle_events_timeout(NULL, &timeout);
+    return -1;
+}
+
 /* read the content of SPI device to buf, make sure the buf is big enough before call  */
 int32_t ch341SpiRead(uint8_t *buf, uint32_t add, uint32_t len)
 {
@@ -460,7 +479,7 @@ int32_t ch341SpiRead(uint8_t *buf, uint32_t add, uint32_t len)
     uint32_t pkg_len, pkg_count;
     struct libusb_transfer *xferBulkIn, *xferBulkOut;
     uint32_t idx = 0;
-    uint32_t ret;
+    int32_t ret = 3;
     int32_t old_counter;
     struct timeval tv = {0, 100};
     struct spi_transfer_in bulk_in = {};
@@ -503,31 +522,34 @@ int32_t ch341SpiRead(uint8_t *buf, uint32_t add, uint32_t len)
         libusb_fill_bulk_transfer(xferBulkIn, devHandle, BULK_READ_ENDPOINT, in,
                 CH341_PACKET_LENGTH, cbBulkIn, &bulk_in, DEFAULT_TIMEOUT);
         buf += max_payload; // advance user's pointer
-        libusb_submit_transfer(xferBulkIn);
         libusb_fill_bulk_transfer(xferBulkOut, devHandle, BULK_WRITE_ENDPOINT, out,
                 pkg_len, cbBulkOut, NULL, DEFAULT_TIMEOUT);
-        libusb_submit_transfer(xferBulkOut);
+        if (submit_spi_exchange(xferBulkIn, xferBulkOut, &bulk_in) < 0) {
+            ret = -1;
+            break;
+        }
         old_counter = bulk_in.bulk_count;
-        while (bulk_in.bulk_count < pkg_count) {
+        while (bulk_in.bulk_count < (ssize_t)pkg_count && bulk_in.bulk_count >= 0) {
             libusb_handle_events_timeout(NULL, &tv);
-            if (bulk_in.bulk_count == -1) { // encountered error
-                len = 0;
-                ret = -1;
-                break;
-            }
-            if (old_counter != bulk_in.bulk_count) { // new package came
-                if (bulk_in.bulk_count != pkg_count)
-                    libusb_submit_transfer(xferBulkIn);  // resubmit bulk in request
+            if (bulk_in.bulk_count >= 0 && old_counter != bulk_in.bulk_count) {
+                if (bulk_in.bulk_count != (ssize_t)pkg_count &&
+                    libusb_submit_transfer(xferBulkIn) < 0)
+                    break;
                 old_counter = bulk_in.bulk_count;
             }
         }
         ch341SpiCs(out, false);
         ret = usbTransfer(__func__, BULK_WRITE_ENDPOINT, out, 3);
-        if (ret < 0) break;
+        if (bulk_in.bulk_count != (ssize_t)pkg_count || ret != 3) {
+            ret = -1;
+            break;
+        }
         if (force_stop == 1) { // user hit ctrl+C
             force_stop = 0;
-            if (len > 0)
+            if (len > 0) {
                 fprintf(stderr, "User hit Ctrl+C, reading unfinished.\n");
+                ret = -1;
+            }
             break;
         }
     }
@@ -546,7 +568,7 @@ int32_t ch341SpiWrite(uint8_t *buf, uint32_t add, uint32_t len)
     uint32_t tmp, pkg_count;
     struct libusb_transfer *xferBulkIn, *xferBulkOut;
     uint32_t idx = 0;
-    uint32_t ret;
+    int32_t ret = 0;
     int32_t old_counter;
     struct timeval tv = {0, 100};
     bool fourbyte = (add + len) > (1 << 24);
@@ -565,6 +587,7 @@ int32_t ch341SpiWrite(uint8_t *buf, uint32_t add, uint32_t len)
 
         out[0] = 0x06; // Write enable
         ret = ch341SpiStream(out, in, 1);
+        if (ret < 0) break;
         ch341SpiCs(out, true);
         idx = CH341_PACKET_LENGTH;
         out[idx++] = CH341A_CMD_SPI_STREAM;
@@ -594,21 +617,26 @@ int32_t ch341SpiWrite(uint8_t *buf, uint32_t add, uint32_t len)
         bulk_in.bulk_count = 0;
         libusb_fill_bulk_transfer(xferBulkIn, devHandle, BULK_READ_ENDPOINT, in,
                 CH341_PACKET_LENGTH, cbBulkIn, &bulk_in, DEFAULT_TIMEOUT);
-        libusb_submit_transfer(xferBulkIn);
         libusb_fill_bulk_transfer(xferBulkOut, devHandle, BULK_WRITE_ENDPOINT, out,
                 idx, cbBulkOut, NULL, DEFAULT_TIMEOUT);
-        libusb_submit_transfer(xferBulkOut);
+        if (submit_spi_exchange(xferBulkIn, xferBulkOut, &bulk_in) < 0) {
+            ret = -1;
+            break;
+        }
         old_counter = bulk_in.bulk_count;
         ret = 0;
-        while (bulk_in.bulk_count < pkg_count) {
+        while (bulk_in.bulk_count < (ssize_t)pkg_count) {
             libusb_handle_events_timeout(NULL, &tv);
             if (bulk_in.bulk_count == -1) { // encountered error
                 ret = -1;
                 break;
             }
             if (old_counter != bulk_in.bulk_count) { // new package came
-                if (bulk_in.bulk_count != pkg_count)
-                    libusb_submit_transfer(xferBulkIn);  // resubmit bulk in request
+                if (bulk_in.bulk_count != (ssize_t)pkg_count &&
+                    libusb_submit_transfer(xferBulkIn) < 0) {
+                    ret = -1;
+                    break;
+                }
                 old_counter = bulk_in.bulk_count;
             }
         }
@@ -618,15 +646,29 @@ int32_t ch341SpiWrite(uint8_t *buf, uint32_t add, uint32_t len)
         if (ret < 0) break;
         out[0] = 0x04; // Write disable
         ret = ch341SpiStream(out, in, 1);
-        do {
+        if (ret < 0) break;
+        struct timespec start, now;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (;;) {
             ret = ch341ReadStatus();
-            if (ret != 0)
-                libusb_handle_events_timeout(NULL, &tv);
-        } while(ret != 0);
+            if (ret < 0 || !(ret & 1))
+                break;
+            libusb_handle_events_timeout(NULL, &tv);
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if ((now.tv_sec - start.tv_sec) * 1000000000LL +
+                now.tv_nsec - start.tv_nsec >= 1000000000LL) {
+                ret = -1;
+                break;
+            }
+        }
+        if (ret < 0) break;
+        ret = 0;
         if (force_stop == 1) { // user hit ctrl+C
             force_stop = 0;
-            if (len > 0)
+            if (len > 0) {
                 fprintf(stderr, "User hit Ctrl+C, writing unfinished.\n");
+                ret = -1;
+            }
             break;
         }
     }
