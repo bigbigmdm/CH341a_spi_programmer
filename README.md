@@ -8,6 +8,10 @@ This is a GUI program used widget QhexEditor. For setting the chip parameters yo
 
 The chip database format compatible with EZP2019, EZP2020, EZP2023, Minpro I, XP866+ programmers. You can edit the database use the [EZP Chip data Editor](https://github.com/bigbigmdm/EZP2019-EZP2025_chip_data_editor)
 
+Read, erase, program, and verify run in the background. The progress bar stays active, and the window cannot close until the operation ends. **Go!** runs the selected steps in order and stops on the first error. Program and verify require an image the same size as the selected flash chip.
+
+On a Wayland desktop, install the Qt 5 Wayland platform plugin for native display scaling. The app falls back to X11 if the Wayland plugin is unavailable.
+
 ![CH341A EEPROM programmer](img/ch341_spi_programmer.png)
 
 ## Building
